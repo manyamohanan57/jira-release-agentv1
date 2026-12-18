@@ -1,20 +1,30 @@
+# Environment & secrets
 .env
-.env.local
-.venv/
-venv/
+.env.*
+!.env.example
+!.env.local.example
+
+# Python
 __pycache__/
 *.py[cod]
+.venv/
+venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .coverage
 htmlcov/
-dist/
-build/
+*.db
+*.sqlite3
+
+# Next.js / Node
 node_modules/
 .next/
 out/
+dist/
+build/
+
+# Local system and logs
 *.log
 .DS_Store
 Thumbs.db
-

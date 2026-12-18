@@ -6,8 +6,8 @@ A Next.js and FastAPI application that assesses software-release requirements us
 
 - `backend/` - FastAPI API, Jira REST client, LangChain agent tools, importer, and report models
 - `frontend/` - Next.js assessment dashboard
-- `data/` - place imported or source datasets here
-- `reports/` - generated reports
+- `TYN_Assessment/inputs/dataset.json` - supplied assessment dataset
+- `backend/reports/` - generated reports and assessment history
 
 ## Setup
 
@@ -40,18 +40,26 @@ API documentation is available at `http://localhost:8000/docs`.
 
 The backend exposes `POST /assessment/run`, `POST /assessment/requirement/{requirement_id}`,
 `POST /imports`, `GET /assessment/{assessment_id}`, and `GET /health`. Assessments are
-persisted in `backend/assessment_history.db` and reports use only Jira records for evidence.
+persisted in `backend/reports/assessment_history.db` and reports use only Jira records for evidence.
+The original `POST /assess` and `GET /history` endpoints remain available for the manifest-driven workflow.
 
 ### Import the dataset
 
 Create a dedicated Jira project first and grant the configured account permission to create
-issues, comments, and issue links. Put the supplied dataset at `data/dataset.json`, then,
+issues, comments, and issue links. The supplied dataset is at `TYN_Assessment/inputs/dataset.json`; from `backend/`, the repeatable importer and verification commands are:
+
+```powershell
+.\.venv\Scripts\python.exe run_import.py
+.\.venv\Scripts\python.exe run_import.py --verify-only
+```
+
+The REST importer is also available. From the `backend/` directory, run:
 from the `backend/` directory, import it with:
 
 ```powershell
 $body = @{
     project_key = "YOUR_PROJECT_KEY"
-    dataset_path = "..\data\dataset.json"
+    dataset_path = "..\TYN_Assessment\inputs\dataset.json"
     dataset_label = "tyn-release-assessment-v2"
 } | ConvertTo-Json
 
@@ -67,10 +75,8 @@ the comment body, and creates links when both source records are present. Re-run
 import reuses issues marked with the same source ID and avoids duplicating marked comments
 and links. The import response reports imported/reused issues, comments, and links.
 
-The workspace does not include the supplied dataset or its release manifest. The importer
-supports common JSON shapes (`issues` with optional nested `fields`, `comments`, and
-`relationships`/`links`, or top-level `comments` and `relationships`), but its mapping to
-the supplied dataset has not been verified. Jira does not allow an importer to impersonate
+The local importer regression tests verify all 400 supplied records, 2,059 comments and
+relationships, including repair of missing comments without duplication. Jira does not allow an importer to impersonate
 the fictional source actors; their identities and timestamps are preserved as text, while
 Jira's native authorship and timestamps remain those of the importing account.
 
@@ -82,17 +88,24 @@ them. The agent's tool-call activity is also logged in the backend terminal. Dow
 saved report as JSON, Markdown, or CSV with:
 
 ```powershell
+New-Item -ItemType Directory -Force -Path reports
 Invoke-WebRequest `
     -Uri "http://localhost:8000/assessment/REPORT_ID/export" `
-    -OutFile "..\reports\release-assessment.json"
+    -OutFile "reports\release-assessment.json"
 
 Invoke-WebRequest `
     -Uri "http://localhost:8000/assessment/REPORT_ID/markdown" `
-    -OutFile "..\reports\release-assessment.md"
+    -OutFile "reports\release-assessment.md"
 
 Invoke-WebRequest `
     -Uri "http://localhost:8000/assessment/REPORT_ID/csv" `
-    -OutFile "..\reports\release-assessment.csv"
+    -OutFile "reports\release-assessment.csv"
+```
+
+The original manifest-driven CLI creates the required submission filenames directly:
+
+```powershell
+.\.venv\Scripts\python.exe -u run_assessment.py
 ```
 
 ### Design and known limits
@@ -102,12 +115,10 @@ Invoke-WebRequest `
   PASS/FAIL result.
 - Agent calls are bounded to control prompt size. Remaining candidate comments are
   retrieved by the assessment pipeline and recorded in the same trace.
-- The current 12 requirement names and evidence thresholds are built into the application.
-  Manifest-driven requirement/threshold loading remains to be mapped and verified against
-  the supplied manifest.
-- Generic importer behavior is covered by local tests, but a full 400-issue / 2,059-comment
-  Jira import and end-to-end report have not been verified from this workspace because the
-  source dataset and manifest are absent.
+- The dashboard workflow uses the 12 defined assessment rules. The CLI workflow discovers
+  the target and linked requirements from the Jira manifest and checks comment citations.
+- Test fixtures exercise the full supplied import and both assessment workflows. A live run
+  still depends on valid Jira and provider credentials and available model quota.
 - AI assistance was used while developing the application and its tests; generated changes
   were reviewed and validated locally. A live Jira/model run is required to validate the
   supplied dataset and provider configuration.
@@ -116,11 +127,16 @@ Invoke-WebRequest `
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
 Open `http://localhost:3000`.
+
+## Tests
+
+From `backend`, run `.\.venv\Scripts\python.exe -m pytest tests -q`.
+From `frontend`, run `npm run build` to check compilation and TypeScript.
 
 ## Docker
 

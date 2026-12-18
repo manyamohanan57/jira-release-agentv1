@@ -1,8 +1,12 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field
 
 from app.assessment import assess_release, assess_release_context
+from app.agent.graph import run_assessment_agent
+from app.config import get_settings, BACKEND_DIR
+from app.db import list_assessment_history, save_assessment_history
 from app.importer import import_dataset
 from app.models import (
     AssessmentRequest,
@@ -12,6 +16,8 @@ from app.models import (
 )
 from app.models import MANDATORY_REQUIREMENTS
 from app.report_renderer import render_csv_report, render_markdown_report
+from app.reports.generator import save_report_artifacts
+from app.services.evidence_validator import ReleaseReport
 from app.storage import AssessmentStore
 
 app = FastAPI(
@@ -28,12 +34,43 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-store = AssessmentStore()
+store = AssessmentStore(str(BACKEND_DIR / "reports" / "assessment_history.db"))
 
 
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+class LegacyAssessRequest(BaseModel):
+    project_key: str = Field(min_length=1)
+    dataset_scope: str = Field(min_length=1)
+    target_release: str = Field(min_length=1)
+
+
+@app.get("/history")
+def history() -> list[dict]:
+    return list_assessment_history(BACKEND_DIR / "reports" / "assessment_history.db")
+
+
+@app.post("/assess", response_model=ReleaseReport)
+def assess_legacy(request: LegacyAssessRequest) -> ReleaseReport:
+    """Retain the original assessment API and its submission artifacts."""
+    try:
+        cfg = get_settings()
+        report = run_assessment_agent(
+            project_key=request.project_key,
+            dataset_scope=request.dataset_scope,
+            target_release=request.target_release,
+            settings=cfg,
+        )
+        save_report_artifacts(report, cfg.reports_dir)
+        save_assessment_history(report, cfg.sqlite_path)
+        return report
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.post("/imports", response_model=ImportResult)

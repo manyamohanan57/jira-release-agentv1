@@ -74,8 +74,9 @@ export default function Home() {
         }),
       });
       if (!response.ok) {
-        const body = await response.json();
-        throw new Error(body.detail ?? "Assessment failed");
+        const body = await response.json().catch(() => null);
+        const detail = body?.detail;
+        throw new Error(typeof detail === "string" ? detail : `Assessment failed (HTTP ${response.status}).`);
       }
       setReport((await response.json()) as Report);
     } catch (caught) {
