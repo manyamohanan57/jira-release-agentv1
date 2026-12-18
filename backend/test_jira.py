@@ -1,40 +1,18 @@
+from app.config import get_settings
+from app.jira_client import JiraClient
 
-import os
-import requests
-from dotenv import load_dotenv
-from requests.auth import HTTPBasicAuth
 
-load_dotenv()
+def main() -> None:
+    """Check Jira authentication and project access without using model quota."""
+    try:
+        config = get_settings(require_model=False)
+        with JiraClient() as jira:
+            jira.verify_access(config.jira_project_key)
+    except Exception as error:
+        print(f"Jira connection failed: {error}")
+        raise SystemExit(1) from error
+    print(f"Jira authentication and access to project {config.jira_project_key} succeeded.")
 
-jira_url = os.getenv("JIRA_URL", "").rstrip("/")
-jira_email = os.getenv("JIRA_EMAIL")
-jira_token = os.getenv("JIRA_API_TOKEN")
 
-if not all([jira_url, jira_email, jira_token]):
-    print("Missing Jira credentials in .env")
-    raise SystemExit(1)
-
-try:
-    response = requests.get(
-        f"{jira_url}/rest/api/3/myself",
-        auth=HTTPBasicAuth(jira_email, jira_token),
-        headers={"Accept": "application/json"},
-        timeout=20
-    )
-
-    print("HTTP Status:", response.status_code)
-    print("Content-Type:", response.headers.get("Content-Type"))
-    print("Response preview:", response.text[:500])
-
-    if response.status_code == 200:
-        try:
-            user = response.json()
-            print("\nSUCCESS: Jira connection established!")
-            print("Connected account:", user.get("displayName"))
-        except ValueError:
-            print("\nJira returned a non-JSON response. Check the URL or response.")
-    else:
-        print("\nJira connection failed. Check the status and response above.")
-
-except requests.RequestException as error:
-    print("Request error:", error)
+if __name__ == "__main__":
+    main()

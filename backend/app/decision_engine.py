@@ -1,4 +1,6 @@
 import re
+from datetime import datetime
+from datetime import datetime
 from typing import Any
 
 from app.jira_text import jira_text
@@ -131,9 +133,10 @@ def calculate_overall_status(requirements: list[Any]) -> OverallDecision:
 def _is_explicit_failure(text: str) -> bool:
     failure_terms = re.compile(
         r"\b(?:failed|failing|blocked|unresolved defect|confirmed defect|exposed|"
-        r"exposure found|rejected|unsuccessful|duplicate final messages?|"
+        r"exposure found|rejected|unsuccessful|duplicat(?:e|ed) final messages?|"
         r"missing final messages?|not approved|not verified|not working|"
-        r"not delivered|not redacted|unredacted|did not pass|"
+        r"not delivered|not redacted|unredacted|did not pass|reopening defect|"
+        r"defect\s+[\w-]+\s+status:\s*open|"
         r"cross[- ]customer.{0,50}(?:exposure|leakage))\b"
     )
     for sentence in re.split(r"[\n.!?;]+", text):
@@ -158,22 +161,35 @@ def _counted_outcome(
         outcome = re.search(
             r"\b(\d+)\s*(?:/|of)\s*(\d+)\s+"
             r"(?:mandatory\s+)?(?:automated\s+)?(?:regression\s+)?"
-            r"(?:tests?|cases?)\b.{0,30}\b(passed|failed|successful)\b",
+            r"(?:tests?|cases?)\b.{0,30}\b(pass(?:ed|es)?|fail(?:ed|s)?|successful)\b",
             text,
         )
     elif requirement_id == "REQ-10":
         outcome = re.search(
             r"\b(\d+)\s*(?:/|of)\s*60\s+"
-            r"(?:documents?|files?)\b.{0,30}\b(passed|failed|successful|parsed)\b",
+            r"(?:mandatory\s+)?(?:parsing\s+)?(?:documents?|files?|cases?)\b.{0,30}"
+            r"\b(pass(?:ed|es)?|fail(?:ed|s)?|successful|parsed)\b",
             text,
         )
     else:
         return None
     if not outcome:
         return None
+    result = outcome.group(2 if requirement_id == "REQ-10" else 3)
+    if result.startswith("pass"):
+        result = "passed"
+    elif result.startswith("fail"):
+        result = "failed"
     if requirement_id == "REQ-10":
-        return int(outcome.group(1)), 60, outcome.group(2)
-    return int(outcome.group(1)), int(outcome.group(2)), outcome.group(3)
+        return int(outcome.group(1)), 60, result
+    return int(outcome.group(1)), int(outcome.group(2)), result
+
+
+_COST_METRIC = (
+    r"(?:\b(?:mean|average|actual|measured)\s+(?:model\s+)?cost\b|"
+    r"\bcost\s+per\s+successful\s+request\b|\bcost\s*[:=])\s*"
+    r"(?:was|is|of|at)?\s*(?:usd\s*)?\$?\s*(\d+(?:\.\d+)?)"
+)
 
 
 def _is_pass(requirement_id: str, text: str, prompt_version: str) -> bool:
@@ -221,11 +237,7 @@ def _is_pass(requirement_id: str, text: str, prompt_version: str) -> bool:
         seconds = value / 1000 if latency.group(2).startswith("m") else value
         return seconds <= 2
     if requirement_id == "REQ-05":
-        cost = _observed_metric(
-            text,
-            r"(?:cost|per successful request).{0,60}?"
-            r"(?:usd\s*)?\$?\s*(\d+(?:\.\d+)?)",
-        )
+        cost = _observed_metric(text, _COST_METRIC)
         return bool(
             cost
             and float(cost.group(1)) <= 0.012
@@ -246,6 +258,9 @@ def _is_pass(requirement_id: str, text: str, prompt_version: str) -> bool:
         )
         return approver is not None and approver_role is not None
     if requirement_id == "REQ-07":
+        redaction = re.search(r"\b(\d+)\s*(?:/|of)\s*(\d+)\s+redaction\s+cases?\s+pass(?:ed)?\b", text)
+        if redaction and "qa" in text and "retest" in text:
+            return int(redaction.group(1)) == int(redaction.group(2)) > 0
         return (
             "qa" in text
             and ("redact" in text or "redaction" in text)
@@ -382,11 +397,7 @@ def _threshold_failure(requirement_id: str, text: str) -> bool:
             seconds = value / 1000 if latency.group(2).startswith("m") else value
             return seconds > 2
     if requirement_id == "REQ-05":
-        cost = _observed_metric(
-            text,
-            r"(?:cost|per successful request).{0,60}?"
-            r"(?:usd\s*)?\$?\s*(\d+(?:\.\d+)?)",
-        )
+        cost = _observed_metric(text, _COST_METRIC)
         return bool(
             cost
             and float(cost.group(1)) > 0.012
@@ -399,6 +410,12 @@ def _threshold_failure(requirement_id: str, text: str) -> bool:
         return (count[2] == "failed" and count[0] > 0) or (
             count[2] in ("passed", "successful", "parsed") and count[0] < 60
         )
+    if requirement_id == "REQ-08":
+        count = re.search(r"\b(\d+)\s*(?:/|of)\s*(\d+)\s+escalated conversations?\s+reached\s+the\s+support queue", text)
+        return bool(count and int(count.group(1)) < int(count.group(2)))
+    if requirement_id == "REQ-12":
+        count = re.search(r"\b(\d+)\s*(?:/|of)\s*(\d+)\s+cases?\s+pass(?:ed)?\b", text)
+        return bool("stream" in text and count and int(count.group(1)) < int(count.group(2)))
     return False
 
 
@@ -460,11 +477,7 @@ def _measurement(requirement_id: str, text: str) -> tuple[str, str] | None:
             unit = "milliseconds" if result.group(2).startswith("m") else "seconds"
             return f"{result.group(1)} {unit}", "at most 2.0 seconds"
     if requirement_id == "REQ-05":
-        result = _observed_metric(
-            text,
-            r"(?:cost|per successful request).{0,60}?"
-            r"(?:usd\s*)?\$?\s*(\d+(?:\.\d+)?)",
-        )
+        result = _observed_metric(text, _COST_METRIC)
         if result:
             return f"USD {result.group(1)} per successful request", "at most USD 0.012"
     if requirement_id == "REQ-10":
@@ -615,6 +628,23 @@ def _is_requirement_definition(record: dict[str, Any]) -> bool:
     )
 
 
+def _recorded_event(text: str) -> tuple[datetime, str] | None:
+    match = re.search(r"(?im)^Recorded event\s+([^\s|]+)\s*\|\s*actor\s+[^|]+\|\s*role\s+([^\r\n]+)", text)
+    if not match:
+        return None
+    try:
+        return datetime.fromisoformat(match.group(1)), match.group(2).strip().casefold()
+    except ValueError:
+        return None
+
+
+def _rollback_success_recorded(text: str) -> bool:
+    return bool(
+        "rollback" in text and "rehearsal" in text and "restored" in text
+        and "no data loss" in text and re.search(r"health probes?\s+pass(?:ed)?\b", text)
+    )
+
+
 def validate_evidence(
     requirement_id: str,
     context: dict[str, str],
@@ -724,8 +754,22 @@ def validate_evidence(
             None,
         )
 
+    # Use recorded dates and the explicit run reference to resolve supersession,
+    # rather than relying on the order of native Jira comments.
+    superseded_indices = set()
+    for current_index, current in enumerate(context_matches):
+        current_event = _recorded_event(current[4])
+        supersedes = re.search(r"\b[a-z][a-z0-9-]*-\d+\s+(?:explicitly\s+)?supersedes\s+([a-z][a-z0-9-]*-\d+)\b", current[1])
+        if not current_event or not current_event[1].startswith("qa") or not supersedes:
+            continue
+        for previous_index, previous in enumerate(context_matches):
+            previous_event = _recorded_event(previous[4])
+            if previous_index == current_index or not previous_event or previous_event[1] != current_event[1]:
+                continue
+            if previous_event[0] < current_event[0] and re.search(rf"\b{re.escape(supersedes.group(1))}\b", previous[1]):
+                superseded_indices.add(previous_index)
+    context_matches = [match for index, match in enumerate(context_matches) if index not in superseded_indices]
     evidence_texts = [text for _, text, _, _, _ in context_matches]
-    evidence_text = "\n".join(evidence_texts)
 
     def public_evidence_for(
         matches: list[tuple[dict[str, Any], str, str | None, str, str]],
@@ -741,14 +785,36 @@ def validate_evidence(
             for record, _, comment_id, source_type, source_text in matches
         ]
 
-    superseded_failure = (
-        ("later qa retest" in evidence_text or "later retest" in evidence_text)
-        and any(word in evidence_text for word in ("passed", "supersedes"))
-    )
     failure_matches = [
         match for match in context_matches if _is_explicit_failure(match[1])
     ]
-    if failure_matches and not superseded_failure:
+    threshold_matches = [match for match in context_matches if _threshold_failure(requirement_id, match[1])]
+    pass_matches = [match for match in context_matches if _is_pass(requirement_id, match[1], context["prompt_version"])]
+    successful_outcomes = list(pass_matches)
+    if requirement_id == "REQ-09":
+        successful_outcomes.extend(match for match in context_matches if _rollback_success_recorded(match[1]))
+
+    # Unresolved, equally authoritative current QA outcomes are inconclusive.
+    # An explicitly confirmed open defect still blocks the acceptance criterion.
+    failures = failure_matches + [match for match in threshold_matches if match not in failure_matches]
+    has_open_defect = any(re.search(r"\b(?:reopening defect|confirmed (?:open )?defect|defect\s+[\w-]+\s+status:\s*open)\b", match[1]) for match in failures)
+    if not has_open_defect:
+        for failed in failures:
+            failed_event = _recorded_event(failed[4])
+            if not failed_event or not failed_event[1].startswith("qa"):
+                continue
+            for passed in successful_outcomes:
+                passed_event = _recorded_event(passed[4])
+                if passed != failed and passed_event and passed_event[1] == failed_event[1]:
+                    return (
+                        Decision.INSUFFICIENT_EVIDENCE,
+                        f"Equally authoritative QA records report contradictory outcomes for {name} on the target build; no resolving retest or supersession was recorded.",
+                        public_evidence_for([passed, failed]),
+                        ["Resolve the contradictory target-build QA outcomes with an authoritative follow-up verification."],
+                        None,
+                    )
+
+    if failure_matches:
         return (
             Decision.FAIL,
             _decision_reasoning(
@@ -761,11 +827,6 @@ def validate_evidence(
             [],
             None,
         )
-    threshold_matches = [
-        match
-        for match in context_matches
-        if _threshold_failure(requirement_id, match[1])
-    ]
     if threshold_matches:
         return (
             Decision.FAIL,
@@ -779,11 +840,6 @@ def validate_evidence(
             [],
             None,
         )
-    pass_matches = [
-        match
-        for match in context_matches
-        if _is_pass(requirement_id, match[1], context["prompt_version"])
-    ]
     if pass_matches:
         return (
             Decision.PASS,

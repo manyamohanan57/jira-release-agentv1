@@ -39,6 +39,10 @@ def build_chat_model(settings: Settings) -> Any:
             model=settings.model_name,
             api_key=settings.groq_api_key,
             temperature=0,
+            max_tokens=1536,
+            max_retries=0,
+            request_timeout=120,
+            model_kwargs={"reasoning_effort": "low"} if settings.model_name.startswith("openai/gpt-oss-") else {},
         )
 
     if provider == "gemini":

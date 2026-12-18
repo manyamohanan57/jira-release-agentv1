@@ -4,7 +4,9 @@ import unittest
 from unittest.mock import patch
 
 from app.agent.manifest import discover_manifest
+from app.assessment import _manifest_candidate_map
 from app.config import DEFAULT_DATASET_PATH, Settings
+from app.decision_engine import validate_evidence
 from app.jira.client import text_to_adf
 from app.jira.importer import import_dataset, verify_dataset
 from app.jira.jira_tools import JiraToolset
@@ -80,6 +82,34 @@ class TestDatasetImport(unittest.TestCase):
         self.assertTrue(all(req.mandatory for req in requirements))
         handoff = next(req for req in requirements if req.requirement_id == "REQ-08")
         self.assertEqual(len(handoff.evidence_keys), 2)
+
+        dashboard_candidates = _manifest_candidate_map(list(jira.issues.values()), {
+            "release": target.release,
+            "commit": target.commit,
+            "service": target.service,
+            "environment": target.environment,
+            "prompt_version": target.prompt,
+        })
+        self.assertIsNotNone(dashboard_candidates)
+        self.assertEqual(len(dashboard_candidates), 12)
+        self.assertEqual(len(dashboard_candidates["REQ-08"]), 3)
+        self.assertLess(sum(len(records) for records in dashboard_candidates.values()), 50)
+
+        context = {"release": target.release, "commit": target.commit, "service": target.service,
+                   "environment": target.environment, "prompt_version": target.prompt}
+        expected = {
+            "REQ-01": "PASS", "REQ-02": "FAIL", "REQ-03": "INSUFFICIENT_EVIDENCE",
+            "REQ-04": "PASS", "REQ-05": "FAIL", "REQ-06": "INSUFFICIENT_EVIDENCE",
+            "REQ-07": "PASS", "REQ-08": "FAIL", "REQ-09": "INSUFFICIENT_EVIDENCE",
+            "REQ-10": "PASS", "REQ-11": "INSUFFICIENT_EVIDENCE", "REQ-12": "FAIL",
+        }
+        for requirement_id, candidates in dashboard_candidates.items():
+            for issue in candidates:
+                issue["fields"]["comment"] = {"comments": jira.get_all_comments(issue["key"])}
+            decision, explanation, evidence, _, _ = validate_evidence(requirement_id, context, candidates)
+            self.assertEqual(decision.value, expected[requirement_id], f"{requirement_id}: {explanation}")
+            if decision.value != "INSUFFICIENT_EVIDENCE":
+                self.assertTrue(evidence)
 
 
 if __name__ == "__main__":

@@ -5,21 +5,27 @@ from urllib.parse import quote
 
 import httpx
 
-from app.config import settings
+from app.config import get_settings
 
 
 def _escape_jql_value(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+class JiraBadRequest(RuntimeError):
+    """A malformed Jira request that the investigation can correct."""
+
+
 class JiraClient:
     AUTHENTICATION_ERROR = (
         "Jira returned HTTP 401: Atlassian rejected the configured email/API token. "
         "Create a new Atlassian API token, set JIRA_EMAIL and JIRA_API_TOKEN in "
-        "backend/.env, and restart the backend. Do not share the token."
+        "backend/.env (not .env.example), then retry. For a scoped token, set "
+        "JIRA_URL to https://api.atlassian.com/ex/jira/<cloudId>. Do not share the token."
     )
 
     def __init__(self) -> None:
+        settings = get_settings(require_model=False, validate=False)
         jira_url = settings.jira_base_url.strip()
         jira_email = settings.jira_email.strip()
         jira_api_token = settings.jira_api_token.strip()
@@ -244,6 +250,13 @@ class JiraClient:
     def _raise_api_error(self, response: httpx.Response) -> None:
         if response.status_code == 401:
             raise RuntimeError(self.AUTHENTICATION_ERROR)
+        if response.status_code == 400:
+            try:
+                body = response.json()
+                details = body.get("errorMessages") or body.get("errors") or "Invalid request."
+            except (ValueError, AttributeError):
+                details = "Invalid request."
+            raise JiraBadRequest(f"Jira rejected the request with status 400: {str(details)[:400]}")
         if response.status_code == 403:
             raise RuntimeError("The configured Jira account cannot access this resource.")
         if response.status_code == 404:

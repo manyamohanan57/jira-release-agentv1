@@ -11,13 +11,13 @@ A Next.js and FastAPI application that assesses software-release requirements us
 
 ## Setup
 
-1. Copy `backend/.env.example` to `backend/.env`, set your Jira URL/email/API token, select `groq`, `gemini`, or `mistral`, and provide that model provider's API key. Backend configuration is loaded from this file regardless of the launch directory. After changing Jira credentials, restart the backend.
+1. Copy `backend/.env.example` to `backend/.env`, set your Jira URL/email/API token, select `groq`, `gemini`, or `mistral`, and provide that model provider's API key. Backend configuration is loaded from this file for each new assessment regardless of the launch directory. Keep actual credentials in `.env`; the example is a Git-tracked template.
 2. Start the backend and frontend as described below.
 3. Assess a release using its Jira project key, dataset label, and target release. The backend searches the scoped Jira dataset, then runs a LangChain tool-calling investigation over relevant Jira comments and linked issues.
 
 The model investigates evidence; a deterministic decision engine applies thresholds and calculates the overall release status. Reports include Jira issue/comment references, source record IDs when present, missing evidence, tool traces, and model usage. Confidence is shown as "Not calculated" rather than using an unsupported fixed score. The frontend displays the requirement results in a readable, horizontally scrollable table. Jira descriptions and comments are treated as untrusted input.
 
-If Jira returns HTTP 401, create a new Atlassian API token and update `JIRA_EMAIL` and `JIRA_API_TOKEN` in `backend/.env`.
+If Jira returns HTTP 401, verify the email belongs to the account that created the token, create a new Atlassian API token, and update `JIRA_EMAIL` and `JIRA_API_TOKEN` in `backend/.env`. Use `https://your-site.atlassian.net` for a site-level API token, or `https://api.atlassian.com/ex/jira/<cloudId>` for a token with scopes. Save the file and retry the assessment.
 
 ## Backend
 

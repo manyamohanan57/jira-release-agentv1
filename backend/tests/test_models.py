@@ -410,8 +410,8 @@ def test_jira_client_trims_configuration_before_basic_auth(
 
     monkeypatch.setattr(
         jira_module,
-        "settings",
-        SimpleNamespace(
+        "get_settings",
+        lambda **_kwargs: SimpleNamespace(
             jira_base_url=" https://jira.example/ ",
             jira_email=" user@example.com ",
             jira_api_token=" token ",

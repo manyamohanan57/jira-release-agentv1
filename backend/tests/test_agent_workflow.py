@@ -3,7 +3,8 @@ from typing import Any
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
 
-from app.agent_workflow import MAX_AGENT_TOOL_CALLS, run_jira_investigation
+from app.agent_workflow import MAX_AGENT_TOOL_CALLS, run_jira_investigation, _compact_tool_payload
+from app import model_retry
 
 
 class FakeBoundModel:
@@ -33,6 +34,71 @@ class FakeChatModel:
 
     def bind_tools(self, _tools: list[StructuredTool]) -> FakeBoundModel:
         return self.bound
+
+
+def test_model_retry_does_not_repeat_completed_jira_tool(monkeypatch):
+    class TransientThrottle(RuntimeError):
+        status_code = 429
+
+    class ThrottledModel(FakeBoundModel):
+        attempted = 0
+
+        def invoke(self, messages):
+            self.attempted += 1
+            if self.attempted == 2:
+                raise TransientThrottle("Please try again in 1.8675s.")
+            return super().invoke(messages)
+
+    model = FakeChatModel()
+    model.bound = ThrottledModel()
+    delays, jira_calls = [], []
+    monkeypatch.setattr(model_retry.time, "sleep", delays.append)
+
+    def comments(issue_key: str) -> list:
+        jira_calls.append(issue_key)
+        return [{"id": "101", "body": "QA verification result"}]
+
+    tool = StructuredTool.from_function(name="get_jira_comments", description="Read comments", func=comments)
+    issue = {"key": "KAN-1", "fields": {"summary": "QA verification", "description": "Evidence"}}
+    _, traces, calls, _, _ = run_jira_investigation(model, [tool], "KAN", "scope", {}, [issue])
+    assert calls == 2
+    assert jira_calls == ["KAN-1"]
+    assert len(delays) == 1
+    assert any(trace.tool == "model_rate_limit_retry" for trace in traces)
+
+
+def test_long_tool_payload_remains_valid_json():
+    import json
+
+    payload = _compact_tool_payload("get_linked_issues", [{"issue_key": f"KAN-{i}", "summary": "Long " * 500} for i in range(10)])
+    result = json.loads(payload)
+    assert result["truncated"] is True
+
+
+def test_invalid_model_selected_jira_query_can_recover():
+    class RecoveryModel(FakeBoundModel):
+        def invoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                return AIMessage(content="", tool_calls=[{"name": "search_jira_issues", "args": {"jql": "invalid"}, "id": "invalid-search", "type": "tool_call"}])
+            if self.calls == 2:
+                assert "Correct the tool arguments" in messages[-1].content
+                return AIMessage(content="", tool_calls=[{"name": "get_jira_comments", "args": {"issue_key": "KAN-1"}, "id": "valid-comments", "type": "tool_call"}])
+            return AIMessage(content="Evidence retrieved.")
+
+    def invalid_search(jql: str, max_results: int = 100) -> list:
+        raise ValueError("Jira rejected the query (HTTP 400)")
+
+    model = FakeChatModel()
+    model.bound = RecoveryModel()
+    tools = [
+        StructuredTool.from_function(name="search_jira_issues", description="Search issues", func=invalid_search),
+        StructuredTool.from_function(name="get_jira_comments", description="Read comments", func=lambda issue_key: [{"id": "1", "body": "Evidence"}]),
+    ]
+    issue = {"key": "KAN-1", "fields": {"summary": "QA", "description": "Evidence"}}
+    _, traces, calls, _, _ = run_jira_investigation(model, tools, "KAN", "scope", {}, [issue])
+    assert calls == 3
+    assert [(trace.tool, trace.success) for trace in traces] == [("search_jira_issues", False), ("get_jira_comments", True)]
 
 
 def test_investigation_agent_invokes_jira_comment_tool(caplog: Any) -> None:

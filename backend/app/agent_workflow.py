@@ -10,6 +10,8 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 
 from app.jira_text import jira_text
+from app.jira_client import JiraBadRequest
+from app.model_retry import invoke_with_retry
 from app.models import MANDATORY_REQUIREMENTS, ToolTraceEntry
 
 
@@ -25,6 +27,7 @@ AGENT_TOOL_NAMES = {
 MAX_AGENT_TURNS = 3
 MAX_AGENT_TOOL_CALLS = 6
 MAX_AGENT_SEARCH_RESULTS = 8
+MAX_TOOL_PAYLOAD_CHARS = 2000
 logger = logging.getLogger(__name__)
 
 
@@ -84,6 +87,23 @@ def _tool_payload(name: str, result: Any) -> Any:
     return result
 
 
+def _compact_tool_payload(name: str, result: Any) -> str:
+    """Send complete small JSON records to the model, retaining full evidence in records."""
+    payload = _tool_payload(name, result)
+    encoded = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
+    if len(encoded) <= MAX_TOOL_PAYLOAD_CHARS:
+        return encoded
+    if isinstance(payload, list):
+        selected = []
+        for item in payload:
+            candidate = json.dumps({"records": [*selected, item], "truncated": True}, ensure_ascii=False, default=str, separators=(",", ":"))
+            if len(candidate) > MAX_TOOL_PAYLOAD_CHARS:
+                break
+            selected.append(item)
+        return json.dumps({"records": selected, "truncated": True}, ensure_ascii=False, default=str, separators=(",", ":"))
+    return json.dumps({"excerpt": encoded[:MAX_TOOL_PAYLOAD_CHARS // 2], "truncated": True}, ensure_ascii=False, separators=(",", ":"))
+
+
 def run_jira_investigation(
     chat_model: Any,
     tools: list[StructuredTool],
@@ -113,7 +133,9 @@ def run_jira_investigation(
                 "release, commit, service, environment, and prompt version. Do not "
                 "assign PASS/FAIL, invent values, or cite issue keys you did not "
                 "retrieve. Make no more than six tool calls; the assessment pipeline "
-                "will retrieve remaining candidate comments if necessary."
+                "will retrieve remaining candidate comments if necessary. For JQL "
+                "search filters, omit ORDER BY because the tool adds the project and dataset scope. "
+                "If a tool returns an error, correct its arguments or choose a different scoped tool."
             )
         ),
         HumanMessage(
@@ -146,6 +168,7 @@ def run_jira_investigation(
     input_tokens = 0
     output_tokens = 0
     tool_call_count = 0
+    successful_tool_count = 0
     bound_model = chat_model.bind_tools(list(tool_map.values()))
 
     logger.info(
@@ -154,7 +177,19 @@ def run_jira_investigation(
     )
     for _ in range(MAX_AGENT_TURNS):
         logger.info("Calling Jira evidence agent model turn %d.", model_calls + 1)
-        response = bound_model.invoke(messages)
+        def trace_retry(delay: float) -> None:
+            now = datetime.now(timezone.utc)
+            traces.append(ToolTraceEntry(
+                tool="model_rate_limit_retry",
+                arguments={"wait_seconds": delay},
+                started_at=now,
+                completed_at=now,
+                duration_ms=0,
+                success=False,
+                result_summary=f"Provider throttled the model request; retry in {delay:.2f}s.",
+            ))
+
+        response = invoke_with_retry(lambda: bound_model.invoke(messages), trace_retry)
         model_calls += 1
         usage = getattr(response, "usage_metadata", {}) or {}
         input_tokens += usage.get("input_tokens", 0)
@@ -163,7 +198,10 @@ def run_jira_investigation(
         calls = getattr(response, "tool_calls", []) or []
         messages.append(response)
         if not calls:
-            if tool_call_count == 0:
+            if successful_tool_count == 0:
+                if tool_call_count and _ < MAX_AGENT_TURNS - 1:
+                    messages.append(HumanMessage(content="The previous tool request failed. Use a valid scoped Jira tool to continue the investigation."))
+                    continue
                 raise RuntimeError(
                     "The configured model did not call a Jira investigation tool. "
                     "Verify the selected model supports tool calling."
@@ -211,10 +249,29 @@ def run_jira_investigation(
             logger.info("Jira evidence agent calling tool %s.", tool_name)
             started_at = datetime.now(timezone.utc)
             timer = perf_counter()
-            result = tool.invoke(arguments)
+            try:
+                result = tool.invoke(arguments)
+            except (ValueError, JiraBadRequest) as error:
+                tool_call_count += 1
+                traces.append(ToolTraceEntry(
+                    tool=tool_name,
+                    arguments=arguments,
+                    started_at=started_at,
+                    completed_at=datetime.now(timezone.utc),
+                    duration_ms=int((perf_counter() - timer) * 1000),
+                    success=False,
+                    result_summary=str(error)[:400],
+                ))
+                messages.append(ToolMessage(
+                    content=json.dumps({"error": str(error)[:400], "action": "Correct the tool arguments or select another scoped tool."}),
+                    tool_call_id=call_id,
+                ))
+                logger.warning("Jira rejected model-selected tool %s; continuing investigation.", tool_name)
+                continue
             logger.info("Jira evidence agent completed tool %s.", tool_name)
             completed_at = datetime.now(timezone.utc)
             tool_call_count += 1
+            successful_tool_count += 1
 
             if tool_name in {
                 "search_jira",
@@ -287,11 +344,7 @@ def run_jira_investigation(
             )
             messages.append(
                 ToolMessage(
-                    content=json.dumps(
-                        _tool_payload(tool_name, result),
-                        ensure_ascii=False,
-                        default=str,
-                    )[:4000],
+                    content=_compact_tool_payload(tool_name, result),
                     tool_call_id=call_id,
                 )
             )
@@ -313,4 +366,6 @@ def run_jira_investigation(
 
     if model_calls == 0:
         raise RuntimeError("The Jira investigation agent did not run.")
+    if successful_tool_count == 0:
+        raise RuntimeError("The model did not complete any successful Jira tool call. Review the investigation configuration and retry.")
     return records, traces, model_calls, input_tokens or None, output_tokens or None

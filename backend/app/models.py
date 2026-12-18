@@ -100,8 +100,8 @@ class AssessmentRequest(BaseModel):
 
     @property
     def effective_project_key(self) -> str:
-        from app.config import settings
-        return self.project_key or settings.jira_project_key
+        from app.config import get_settings
+        return self.project_key or get_settings(require_model=False, validate=False).jira_project_key
 
     @property
     def effective_release(self) -> str:

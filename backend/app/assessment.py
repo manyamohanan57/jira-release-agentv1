@@ -9,10 +9,11 @@ from pydantic import BaseModel, Field
 
 from app.agent_workflow import run_jira_investigation
 from app.agent_tools import build_tools
-from app.config import settings
+from app.config import get_settings
 from app.jira_text import jira_text
 from app.jira_client import JiraClient
 from app.model_factory import build_chat_model, validate_model_configuration
+from app.model_retry import invoke_with_retry
 from app.models import (
     Decision,
     OverallDecision,
@@ -136,6 +137,7 @@ def assess_release(
     project_key: str, dataset_label: str, target_release: str
 ) -> ReleaseReadinessReport:
     started = perf_counter()
+    settings = get_settings(validate=False)
     validate_model_configuration(settings)
     chat_model = build_chat_model(settings)
 
@@ -210,7 +212,7 @@ def assess_release(
     structured_model = chat_model.with_structured_output(
         AssessmentResult, include_raw=True
     )
-    model_result = structured_model.invoke(prompt)
+    model_result = invoke_with_retry(lambda: structured_model.invoke(prompt))
     parsed_result = model_result.get("parsed")
     if parsed_result is None:
         error = model_result.get("parsing_error")
@@ -253,6 +255,88 @@ _REQUIREMENT_TERMS: dict[str, tuple[str, ...]] = {
     "REQ-12": ("streaming integrity", "streaming verification", "streaming qa"),
 }
 _SOURCE_ID_PATTERN = re.compile(r"\bREC-\d+\b", re.IGNORECASE)
+
+
+def _manifest_candidate_map(
+    issues: list[dict[str, Any]], context: dict[str, str]
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Resolve the assessed requirements and dependencies from actual Jira manifest links."""
+    by_source: dict[str, dict[str, Any]] = {}
+    manifests = []
+    for issue in issues:
+        fields = issue.get("fields", {})
+        description = jira_text(fields.get("description", ""))
+        source = re.search(r"(?im)^\s*Source ID:\s*([A-Z0-9-]+)\s*$", description)
+        if source:
+            identifier = source.group(1).upper()
+            if identifier in by_source:
+                raise ValueError(f"Duplicate scoped Jira source identifier: {identifier}.")
+            by_source[identifier] = issue
+        if "rr-manifest" in fields.get("labels", []) or re.search(r"(?im)^\s*Kind:\s*manifest\s*$", description):
+            manifests.append(issue)
+
+    if not manifests:
+        return None  # Support older datasets without a declared manifest.
+
+    matches = []
+    for manifest in manifests:
+        description = jira_text(manifest["fields"].get("description", ""))
+        target_match = re.search(r"(?m)^Target:\s*(\{[^\r\n]+\})", description)
+        if not target_match:
+            raise ValueError(f"Manifest {manifest['key']} does not specify a target build.")
+        target = json.loads(target_match.group(1))
+        if str(target.get("release", "")).casefold() == context["release"].casefold():
+            matches.append((manifest, target))
+
+    if len(matches) != 1:
+        raise ValueError(f"Expected one scoped Jira manifest for {context['release']}; found {len(matches)}.")
+    manifest, target = matches[0]
+    for field in ("release", "commit", "service", "environment", "prompt_version"):
+        manifest_value = target.get("prompt" if field == "prompt_version" else field)
+        if str(manifest_value).casefold() != str(context[field]).casefold():
+            raise ValueError(f"Requested {field} does not match the target in Jira manifest {manifest['key']}.")
+
+    def declared_links(issue: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+        fields = issue.get("fields", {})
+        text = jira_text(fields.get("description", ""))
+        match = re.search(r"(?im)^\s*Linked Source IDs:\s*([^\r\n]+)", text)
+        if not match or match.group(1).strip().casefold() == "none":
+            return []
+        jira_keys = {
+            link[direction].get("key")
+            for link in fields.get("issuelinks", [])
+            for direction in ("outwardIssue", "inwardIssue") if direction in link
+        }
+        linked = []
+        for identifier in map(str.strip, match.group(1).upper().split(",")):
+            target_issue = by_source.get(identifier)
+            if not target_issue or target_issue.get("key") not in jira_keys:
+                raise ValueError(f"Missing scoped Jira relationship {issue['key']} -> {identifier}.")
+            linked.append((identifier, target_issue))
+        return linked
+
+    requirement_links = declared_links(manifest)
+    if len(requirement_links) != len(MANDATORY_REQUIREMENTS) or {identifier for identifier, _ in requirement_links} != set(MANDATORY_REQUIREMENTS):
+        raise ValueError(f"Manifest {manifest['key']} does not link all 12 mandatory requirements.")
+
+    candidate_map = {}
+    for requirement_id, requirement in requirement_links:
+        if not _is_requirement_definition(requirement):
+            raise ValueError(f"Manifest link {requirement['key']} is not a requirement definition.")
+        pending = [requirement]
+        visited: dict[str, dict[str, Any]] = {}
+        while pending:
+            record = pending.pop(0)
+            key = str(record["key"])
+            if key in visited:
+                continue
+            visited[key] = record
+            pending.extend(
+                linked for identifier, linked in declared_links(record)
+                if identifier != "MANIFEST" and identifier not in MANDATORY_REQUIREMENTS
+            )
+        candidate_map[requirement_id] = list(visited.values())
+    return candidate_map
 
 
 def _source_identifiers(issue: dict[str, Any]) -> tuple[str | None, list[str]]:
@@ -437,6 +521,7 @@ def assess_release_context(
     prompt_version: str = "p7",
 ) -> ReleaseReadinessReport:
     started = perf_counter()
+    settings = get_settings(validate=False)
     validate_model_configuration(settings)
     chat_model = build_chat_model(settings)
     context = {
@@ -481,14 +566,20 @@ def assess_release_context(
                 f"'{dataset_label}'. Check the project and label, then try again."
             )
 
-        candidates_by_requirement = _requirement_candidates(scoped_issues)
+        manifest_candidates = _manifest_candidate_map(scoped_issues, context)
+        candidates_by_requirement = manifest_candidates or _requirement_candidates(scoped_issues)
         requirement_definitions = _requirement_definition_records(
             candidates_by_requirement
         )
-        assessment_candidates = _target_service_candidates(
-            candidates_by_requirement,
-            service,
-        )
+        if manifest_candidates:
+            assessment_candidates = list({
+                str(issue["key"]): issue
+                for issues in manifest_candidates.values()
+                for issue in issues
+                if not _is_requirement_definition(issue)
+            }.values())
+        else:
+            assessment_candidates = _target_service_candidates(candidates_by_requirement, service)
         if not assessment_candidates:
             assessment_candidates = [
                 issue
@@ -543,19 +634,27 @@ def assess_release_context(
         already_fetched = {
             str(trace.arguments.get("issue_key"))
             for trace in agent_traces
-            if trace.tool == "get_jira_comments"
+            if trace.tool == "get_jira_comments" and trace.success
         }
+        manifest_keys = {str(issue["key"]) for issues in (manifest_candidates or {}).values() for issue in issues}
         unique_records = [
             issue
             for issue in records.values()
             if not _is_requirement_definition(issue)
+            and (not manifest_candidates or str(issue["key"]) in manifest_keys)
         ]
         comment_tool = next(tool for tool in tools if tool.name == "get_jira_comments")
         traces.extend(
             _fetch_candidate_comments(unique_records, comment_tool, already_fetched)
         )
 
-    candidate_map = _requirement_candidates(list(records.values()))
+    if manifest_candidates:
+        candidate_map = {
+            requirement_id: [records.get(str(issue["key"]), issue) for issue in issues]
+            for requirement_id, issues in manifest_candidates.items()
+        }
+    else:
+        candidate_map = _requirement_candidates(list(records.values()))
     requirements: list[RequirementResult] = []
     for requirement_id, name in MANDATORY_REQUIREMENTS.items():
         status, reasoning, evidence, missing, confidence = validate_evidence(
@@ -577,9 +676,10 @@ def assess_release_context(
 
     overall = calculate_overall_status(requirements)
     if model_calls:
+        jira_tool_count = sum(trace.tool != "model_rate_limit_retry" for trace in traces)
         summary = (
             f"The Jira investigation agent made {model_calls} model calls and used "
-            f"{len(traces)} Jira tool calls to inspect {len(records)} scoped issues. "
+            f"{jira_tool_count} Jira tool calls to inspect {len(records)} scoped issues. "
             f"Deterministic rules evaluated all {len(requirements)} mandatory requirements."
         )
     else:

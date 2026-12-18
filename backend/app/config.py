@@ -7,13 +7,13 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = BACKEND_DIR.parent
 DEFAULT_DATASET_PATH = REPO_ROOT / "TYN_Assessment" / "inputs" / "dataset.json"
 
-def _load_local_env() -> None:
-    # Explicit nonempty local values override stale process variables. An empty
-    # example-file placeholder must not erase a credential set in the environment.
-    for env_file in (REPO_ROOT / ".env", BACKEND_DIR / ".env"):
-        for name, value in dotenv_values(env_file).items():
-            if value:
-                os.environ[name] = value
+def _configuration_sources() -> tuple[dict[str, str | None], ...]:
+    """Read current local files without mutating the long-running process environment."""
+    return (
+        dict(dotenv_values(BACKEND_DIR / ".env")),
+        dict(dotenv_values(REPO_ROOT / ".env")),
+        dict(os.environ),
+    )
 
 
 class Settings(BaseModel):
@@ -51,17 +51,27 @@ class Settings(BaseModel):
 
 
 def get_settings(require_model: bool = True, *, validate: bool = True) -> Settings:
-    _load_local_env()
-    jira_url = (os.getenv("JIRA_BASE_URL") or os.getenv("JIRA_URL", "")).strip().rstrip("/")
-    jira_email = os.getenv("JIRA_EMAIL", "").strip()
-    jira_api_token = os.getenv("JIRA_API_TOKEN", "").strip()
-    jira_project_key = os.getenv("JIRA_PROJECT_KEY", "").strip()
+    sources = _configuration_sources()
 
-    gemini_api_key = (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY", "")).strip()
-    mistral_api_key = os.getenv("MISTRAL_API_KEY", "").strip()
-    groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
+    def value(*names: str, default: str = "") -> str:
+        # An alias in the local .env takes precedence over a different alias
+        # left over in the process environment. Empty values can fall back.
+        for source in sources:
+            for name in names:
+                if item := (source.get(name) or "").strip():
+                    return item
+        return default
 
-    raw_provider = (os.getenv("MODEL_PROVIDER") or os.getenv("LLM_PROVIDER", "")).strip().lower()
+    jira_url = value("JIRA_BASE_URL", "JIRA_URL").rstrip("/")
+    jira_email = value("JIRA_EMAIL")
+    jira_api_token = value("JIRA_API_TOKEN")
+    jira_project_key = value("JIRA_PROJECT_KEY")
+
+    gemini_api_key = value("GOOGLE_API_KEY", "GEMINI_API_KEY")
+    mistral_api_key = value("MISTRAL_API_KEY")
+    groq_api_key = value("GROQ_API_KEY")
+
+    raw_provider = value("MODEL_PROVIDER", "LLM_PROVIDER").lower()
     if raw_provider:
         llm_provider = raw_provider
     elif groq_api_key:
@@ -92,7 +102,7 @@ def get_settings(require_model: bool = True, *, validate: bool = True) -> Settin
     if validate and missing:
         raise ValueError(f"Missing required environment variables: {', '.join(missing)}")
 
-    generic_model = os.getenv("MODEL_NAME", "").strip()
+    generic_model = value("MODEL_NAME")
     return Settings(
         jira_url=jira_url,
         jira_email=jira_email,
@@ -100,16 +110,11 @@ def get_settings(require_model: bool = True, *, validate: bool = True) -> Settin
         jira_project_key=jira_project_key,
         llm_provider=llm_provider,
         gemini_api_key=gemini_api_key,
-        gemini_model=(generic_model if llm_provider == "gemini" and generic_model else os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")).strip(),
+        gemini_model=(generic_model if llm_provider == "gemini" and generic_model else value("GEMINI_MODEL", default="gemini-3.1-flash-lite")),
         mistral_api_key=mistral_api_key,
-        mistral_model=(generic_model if llm_provider == "mistral" and generic_model else os.getenv("MISTRAL_MODEL", "mistral-large-latest")).strip(),
+        mistral_model=(generic_model if llm_provider == "mistral" and generic_model else value("MISTRAL_MODEL", default="mistral-large-latest")),
         groq_api_key=groq_api_key,
-        groq_model=(generic_model if llm_provider == "groq" and generic_model else os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")).strip(),
-        dataset_label=os.getenv("DATASET_LABEL", "tyn-release-assessment-v2").strip(),
-        target_release=os.getenv("TARGET_RELEASE", "R2.4").strip(),
+        groq_model=(generic_model if llm_provider == "groq" and generic_model else value("GROQ_MODEL", default="llama-3.3-70b-versatile")),
+        dataset_label=value("DATASET_LABEL", default="tyn-release-assessment-v2"),
+        target_release=value("TARGET_RELEASE", default="R2.4"),
     )
-
-
-# The newer REST workflow reads a shared settings object, while CLI runs load
-# credentials afresh. Importing the server must remain possible without credentials.
-settings = get_settings(require_model=False, validate=False)

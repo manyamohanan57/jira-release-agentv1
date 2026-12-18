@@ -12,6 +12,7 @@ from app.agent.manifest import discover_manifest
 from app.config import Settings, get_settings
 from app.jira.client import JiraClient
 from app.jira.jira_tools import JiraToolset
+from app.model_retry import invoke_with_retry, retry_delay
 from app.services.decision_engine import compute_overall_decision
 from app.services.evidence_validator import (
     ReleaseReport,
@@ -184,6 +185,8 @@ def _run_openai_compat_loop(
                 "tool_choice": "auto",
                 "temperature": 0.0,
             }
+        if provider_name.lower() == "groq":
+            payload["max_completion_tokens"] = 1536
 
         print(f"[Agent step {step_idx + 1}/{max_steps}] sending request...", flush=True)
         if trace_callback:
@@ -195,12 +198,22 @@ def _run_openai_compat_loop(
 
         resp: requests.Response | None = None
         backoffs = [5.0, 10.0, 15.0, 25.0, 40.0]
+
+        def send_request() -> requests.Response:
+            response = requests.post(endpoint_url, headers=headers, json=payload, timeout=120)
+            if response.status_code == 429:
+                response.raise_for_status()
+            return response
+
+        def trace_retry(delay: float) -> None:
+            if trace_callback:
+                trace_callback("model_rate_limit_retry", {"provider": provider_name, "wait_seconds": delay}, "Provider throttled the model request")
+
         for attempt in range(len(backoffs) + 1):
-            resp = requests.post(endpoint_url, headers=headers, json=payload, timeout=120)
-            if resp.status_code == 429 or resp.status_code >= 500:
+            resp = invoke_with_retry(send_request, trace_retry)
+            if resp.status_code >= 500:
                 if attempt < len(backoffs):
-                    retry_after = resp.headers.get("Retry-After")
-                    delay = float(retry_after) if retry_after else backoffs[attempt]
+                    delay = min(retry_delay(resp.headers, resp.text, attempt), 40.0) if resp.headers.get("Retry-After") else backoffs[attempt]
                     time.sleep(delay)
                     continue
             break
@@ -338,11 +351,11 @@ def _run_gemini_loop(
                 "Sent bounded assessment/tool payload",
             )
         try:
-            response = ai_client.models.generate_content(
+            response = invoke_with_retry(lambda: ai_client.models.generate_content(
                 model=cfg.gemini_model,
                 contents=contents,
                 config=config,
-            )
+            ))
         except Exception as exc:
             error_text = str(exc).lower()
             if "api_key_invalid" in error_text or "api key not valid" in error_text:
